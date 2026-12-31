@@ -1,0 +1,232 @@
+from __future__ import annotations
+
+import matplotlib.pyplot as plt
+import pandas as pd
+import seaborn as sns
+import streamlit as st
+
+from app.components import (
+    available_models,
+    load_evaluation_metrics,
+    plot_applicant_shap_bar,
+    render_synthetic_banner,
+)
+from config import FIGURES_DIR, FEATURE_COLUMNS, TARGET_COLUMN
+from src.data_loader import load_credit_data
+from src.evaluate import evaluate_models
+from src.explainability import explain_single_applicant, generate_global_shap_summary
+from src.predict import load_trained_artifacts, predict_credit_risk
+from src.preprocessing import clean_raw_dataframe, detect_outliers_iqr, split_train_test
+from src.train import train_all_models
+
+st.set_page_config(
+    page_title="Intelligent Credit Risk Prediction",
+    page_icon="💳",
+    layout="wide",
+)
+
+
+@st.cache_data
+def get_dataset():
+    return load_credit_data()
+
+
+def main() -> None:
+    st.title("Intelligent Credit Risk Prediction")
+    st.caption("Sistem Prediksi Gagal Bayar Pinjaman berbasis Machine Learning & Explainable AI (SHAP)")
+
+    df_raw, is_synthetic = get_dataset()
+    render_synthetic_banner(is_synthetic)
+
+    page = st.sidebar.radio(
+        "Navigasi Halaman",
+        [
+            "1. Home Dashboard",
+            "2. Dataset Overview",
+            "3. Exploratory Data Analysis",
+            "4. Model Training",
+            "5. Model Evaluation",
+            "6. Credit Risk Prediction",
+            "7. Explainable AI (SHAP)",
+        ],
+    )
+
+    if page == "1. Home Dashboard":
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Jumlah Baris", f"{len(df_raw):,}")
+        c2.metric("Jumlah Fitur", len(FEATURE_COLUMNS))
+        default_rate = df_raw[TARGET_COLUMN].mean() * 100 if TARGET_COLUMN in df_raw else 0.0
+        c3.metric("Default Rate", f"{default_rate:.2f}%")
+        c4.metric("Model Tersedia", len(available_models()))
+
+        st.markdown("### Ringkasan Arsitektur")
+        st.write(
+            "Pipeline menerapkan **stratified split**, **feature engineering**, "
+            "**median imputation + scaling**, **SMOTE pada data training saja**, "
+            "dan evaluasi berbasis **PR-AUC, Recall, ROC-AUC, serta SHAP**."
+        )
+
+    elif page == "2. Dataset Overview":
+        st.subheader("Cuplikan Dataset")
+        st.dataframe(df_raw.head(25), use_container_width=True)
+        st.subheader("Statistik Deskriptif")
+        st.dataframe(df_raw.describe().T, use_container_width=True)
+        st.subheader("Missing Values")
+        st.dataframe(df_raw.isna().sum().rename("missing_count"), use_container_width=True)
+
+    elif page == "3. Exploratory Data Analysis":
+        col_a, col_b = st.columns(2)
+        with col_a:
+            st.subheader("Distribusi Target")
+            fig, ax = plt.subplots(figsize=(5, 3.5))
+            df_raw[TARGET_COLUMN].value_counts().plot(kind="bar", ax=ax, color=["#0284c7", "#dc2626"])
+            ax.set_xticklabels(["0 (No Default)", "1 (Default)"], rotation=0)
+            st.pyplot(fig)
+            plt.close(fig)
+
+        with col_b:
+            feature_pick = st.selectbox("Distribusi Fitur Numerik", FEATURE_COLUMNS)
+            fig, ax = plt.subplots(figsize=(5, 3.5))
+            sns.histplot(data=df_raw, x=feature_pick, hue=TARGET_COLUMN, bins=30, kde=True, ax=ax)
+            st.pyplot(fig)
+            plt.close(fig)
+
+        st.subheader("Heatmap Korelasi")
+        fig, ax = plt.subplots(figsize=(9, 5))
+        numeric_df = df_raw.select_dtypes(include="number")
+        sns.heatmap(numeric_df.corr(), annot=True, fmt=".2f", cmap="coolwarm", ax=ax)
+        st.pyplot(fig)
+        plt.close(fig)
+
+        st.subheader("Deteksi Outlier (IQR)")
+        cleaned_df, _ = clean_raw_dataframe(df_raw)
+        st.json(detect_outliers_iqr(cleaned_df))
+
+    elif page == "4. Model Training":
+        st.subheader("Pelatihan & Hyperparameter Tuning")
+        use_smote = st.checkbox("Gunakan SMOTE (hanya pada data training)", value=True)
+        n_iter = st.slider("RandomizedSearchCV n_iter", min_value=3, max_value=20, value=6)
+        cv_splits = st.slider("Stratified K-Fold Splits", min_value=3, max_value=5, value=3)
+
+        if st.button("Latih Semua Model", type="primary"):
+            with st.spinner("Melatih Logistic Regression, Random Forest, dan XGBoost..."):
+                cleaned_df, _ = clean_raw_dataframe(df_raw)
+                X_train, X_test, y_train, y_test = split_train_test(cleaned_df)
+                models = train_all_models(
+                    X_train, y_train, use_smote=use_smote, n_iter=n_iter, cv_splits=cv_splits
+                )
+                _, fe = load_trained_artifacts("XGBoost")
+                evaluate_models(models, fe, X_test, y_test)
+            st.success("Training dan evaluasi selesai. Artefak tersimpan di folder `models/` dan `reports/`.")
+
+    elif page == "5. Model Evaluation":
+        metrics_data = load_evaluation_metrics()
+        if not metrics_data:
+            st.info("Belum ada hasil evaluasi. Jalankan `python main.py` atau latih model di halaman 4.")
+            return
+
+        st.success(f"Model Terbaik (berdasarkan PR-AUC & Recall): **{metrics_data['best_model']}**")
+        rows = []
+        for m_name, m_val in metrics_data["models"].items():
+            rows.append(
+                {
+                    "Model": m_name,
+                    "Accuracy": round(m_val["accuracy"], 4),
+                    "Precision": round(m_val["precision"], 4),
+                    "Recall": round(m_val["recall"], 4),
+                    "F1-Score": round(m_val["f1_score"], 4),
+                    "ROC-AUC": round(m_val["roc_auc"], 4),
+                    "PR-AUC": round(m_val["pr_auc"], 4),
+                }
+            )
+        st.dataframe(pd.DataFrame(rows), use_container_width=True)
+
+        c1, c2 = st.columns(2)
+        roc_path = FIGURES_DIR / "roc_comparison.png"
+        pr_path = FIGURES_DIR / "pr_comparison.png"
+        if roc_path.exists():
+            c1.image(str(roc_path), caption="ROC Curve Comparison")
+        if pr_path.exists():
+            c2.image(str(pr_path), caption="Precision-Recall Curve Comparison")
+
+        st.subheader("Confusion Matrices")
+        cols = st.columns(3)
+        for idx, m_name in enumerate(["Logistic Regression", "Random Forest", "XGBoost"]):
+            cm_path = FIGURES_DIR / f"cm_{m_name.lower().replace(' ', '_')}.png"
+            if cm_path.exists():
+                cols[idx].image(str(cm_path), caption=m_name)
+
+    elif page == "6. Credit Risk Prediction":
+        avail = available_models()
+        if not avail:
+            st.warning("Model belum tersedia. Latih model terlebih dahulu.")
+            return
+
+        model_choice = st.selectbox("Pilih Model", avail, index=avail.index("XGBoost") if "XGBoost" in avail else 0)
+        threshold = st.slider("Threshold High Risk", 0.1, 0.9, 0.5, 0.05)
+
+        col1, col2 = st.columns(2)
+        with col1:
+            person_age = st.number_input("Umur (person_age)", 18, 90, 32)
+            person_income = st.number_input("Pendapatan Tahunan (person_income)", 1000.0, 2000000.0, 65000.0)
+            person_emp_length = st.number_input("Lama Bekerja Tahun (person_emp_length)", 0.0, 45.0, 4.0)
+            loan_amnt = st.number_input("Jumlah Pinjaman (loan_amnt)", 500.0, 250000.0, 15000.0)
+        with col2:
+            loan_int_rate = st.number_input("Suku Bunga % (loan_int_rate)", 1.0, 40.0, 13.5)
+            loan_percent_income = st.number_input(
+                "Rasio Pinjaman/Pendapatan",
+                0.0,
+                2.0,
+                round(float(loan_amnt / max(person_income, 1.0)), 4),
+            )
+            credit_score = st.number_input("Skor Kredit (credit_score)", 300, 850, 640)
+            previous_defaults = st.selectbox("Riwayat Gagal Bayar (previous_defaults)", [0, 1])
+
+        if st.button("Predict Credit Risk", type="primary"):
+            payload = {
+                "person_age": person_age,
+                "person_income": person_income,
+                "person_emp_length": person_emp_length,
+                "loan_amnt": loan_amnt,
+                "loan_int_rate": loan_int_rate,
+                "loan_percent_income": loan_percent_income,
+                "credit_score": credit_score,
+                "previous_defaults": previous_defaults,
+            }
+            result = predict_credit_risk(payload, model_name=model_choice, threshold=threshold)
+            st.metric("Kategori Risiko", result["risk_category"])
+            st.metric("Probabilitas Gagal Bayar", f"{result['default_percentage']:.2f}%")
+
+            model, fe = load_trained_artifacts(model_choice)
+            bg_df = df_raw[FEATURE_COLUMNS].dropna().sample(min(200, len(df_raw)), random_state=42)
+            exp_df = explain_single_applicant(
+                model, fe, result["input_dataframe"], bg_df, model_name=model_choice
+            )
+            st.pyplot(plot_applicant_shap_bar(exp_df))
+            st.dataframe(exp_df, use_container_width=True)
+
+    elif page == "7. Explainable AI (SHAP)":
+        avail = available_models()
+        if not avail:
+            st.warning("Model belum tersedia. Latih model terlebih dahulu.")
+            return
+
+        model_choice = st.selectbox("Pilih Model untuk SHAP", avail, index=0)
+        summary_path = FIGURES_DIR / "shap_summary.png"
+
+        if st.button("Hitung SHAP Global Summary"):
+            with st.spinner("Menghitung nilai SHAP..."):
+                model, fe = load_trained_artifacts(model_choice)
+                sample_df = df_raw[FEATURE_COLUMNS].dropna().sample(min(300, len(df_raw)), random_state=42)
+                info = generate_global_shap_summary(model, fe, sample_df, model_name=model_choice)
+                st.session_state["shap_ranking"] = info["feature_ranking"]
+
+        if summary_path.exists():
+            st.image(str(summary_path), caption="SHAP Summary Plot")
+        if "shap_ranking" in st.session_state:
+            st.subheader("Peringkat Fitur Paling Berpengaruh")
+            st.dataframe(pd.DataFrame(st.session_state["shap_ranking"]), use_container_width=True)
+
+
+if __name__ == "__main__":
+    main()
